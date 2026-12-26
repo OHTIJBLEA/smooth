@@ -158,6 +158,51 @@ pub fn claude(json: &str, seen: i64) -> Option<Plan> {
     (!windows.is_empty()).then(|| Plan { id: "claude".into(), name: "Claude".into(), maker: "Claude".into(), windows, seen, spare: 0 })
 }
 
+/// Model quotas returned by the official Antigravity CLI, agy usage --json.
+pub fn antigravity(json: &str, seen: i64) -> Option<Plan> {
+    let v: Value = serde_json::from_str(json).ok()?;
+    if v.get("status")?.as_str()? != "SUCCESS" {
+        return None;
+    }
+    let groups = v.pointer("/command/data/groups")?.as_array()?;
+    let mut windows = Vec::new();
+    for group in groups {
+        let Some(name) = group.get("name").and_then(Value::as_str) else { continue };
+        let name = match name {
+            "Gemini Models" => "Gemini",
+            "Claude and GPT models" => "Claude / GPT",
+            other => other,
+        };
+        let Some(buckets) = group.get("buckets").and_then(Value::as_array) else { continue };
+        for bucket in buckets {
+            let Some(left) = bucket.get("remaining_fraction").and_then(Value::as_f64) else { continue };
+            if !(0.0..=1.0).contains(&left) {
+                continue;
+            }
+            let (period, length) = match bucket.get("window").and_then(Value::as_str) {
+                Some("5h") => ("5 h", 5 * 3600),
+                Some("weekly") => ("Week", 7 * DAY),
+                _ => continue,
+            };
+            windows.push(Window {
+                label: format!("{name} · {}", crate::i18n::tr(period)),
+                used: ((1.0 - left) * 100.0) as f32,
+                resets_at: bucket.get("reset_time").and_then(moment).unwrap_or(0),
+                length,
+            });
+        }
+    }
+    if windows.is_empty() {
+        return None;
+    }
+    // When two model groups share a period, the more constrained one goes first.
+    windows.sort_by(|a, b| b.used.total_cmp(&a.used));
+    Some(Plan {
+        id: "antigravity".into(), name: "Antigravity".into(), maker: "Antigravity".into(),
+        windows, seen, spare: 0,
+    })
+}
+
 /// The last limits recorded in a Codex session file (one JSON object per line).
 pub fn codex(jsonl: &str, seen: i64) -> Option<Plan> {
     jsonl.lines().rev().filter(|l| l.contains("rate_limits")).find_map(|l| {
@@ -254,6 +299,21 @@ mod tests {
     use super::*;
     fn win(used: f32, resets_at: i64, length: i64) -> Window {
         Window { label: String::new(), used, resets_at, length }
+    }
+    #[test]
+    fn reads_antigravity_groups_and_periods() {
+        let raw = r#"{"status":"SUCCESS","command":{"data":{"groups":[
+            {"name":"Gemini Models","buckets":[{"window":"weekly","remaining_fraction":0.8,"reset_time":"2026-12-27T20:18:04Z"},{"window":"5h","remaining_fraction":1}]},
+            {"name":"Claude and GPT models","buckets":[{"window":"weekly","remaining_fraction":0.6},{"window":"5h","remaining_fraction":0.9}]}
+        ]}}}"#;
+        let p = antigravity(raw, 123).unwrap();
+        assert_eq!(p.windows.len(), 4);
+        assert_eq!(p.windows[1].resets_at, moment(&Value::from("2026-12-27T20:18:04Z")).unwrap());
+        assert_eq!(p.main(Number::Fullest, 123).unwrap().used, 40.0);
+        assert_eq!(p.main(Number::Week, 123).unwrap().used, 40.0);
+        assert_eq!(p.main(Number::Session, 123).unwrap().used, 10.0);
+        assert!(antigravity(r#"{"status":"ERROR"}"#, 0).is_none());
+        assert!(antigravity(&raw.replace("remaining_fraction", "other"), 0).is_none());
     }
     #[test]
     fn reads_claude() {

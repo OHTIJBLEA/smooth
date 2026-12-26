@@ -1,4 +1,4 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![windows_subsystem = "windows"]
 mod acts;
 mod app;
 mod clips;
@@ -43,7 +43,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let arg = |i: usize| args.get(i).map_or("", |s| s.as_str());
     let first = arg(0);
-    if matches!(first, "--render" | "--help" | "-h" | "/?" | "--version") {
+    if matches!(first, "--render" | "--help" | "-h" | "/?" | "--version" | "--check-ru") && std::io::IsTerminal::is_terminal(&std::io::stdout()) {
         // A program without a console can still write to the one it was started from.
         let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
     }
@@ -54,7 +54,14 @@ fn main() {
         }
     };
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
-    smooth_core::i18n::set_polish(util::system_look().polish);
+    let look = util::system_look();
+    smooth_core::i18n::set_language(if look.russian {
+        smooth_core::config::Lang::Ru
+    } else if look.polish {
+        smooth_core::config::Lang::Pl
+    } else {
+        smooth_core::config::Lang::En
+    });
     match first {
         "" | "--try" => run(first == "--try"),
         "--render" => {
@@ -77,6 +84,15 @@ fn main() {
         "--install" => end(install::install()),
         "--uninstall" => end(install::uninstall()),
         "--claude-statusline" => install::claude_line(),
+        "--check-ru" => {
+            use smooth_core::{config::{Config, Lang}, i18n};
+            let cfg = Config::parse("[general]\nlanguage = \"ru\"\n");
+            i18n::set_language(cfg.general.language);
+            if cfg.general.language != Lang::Ru || !i18n::russian_complete() || i18n::tr("Settings") != "Настройки" {
+                std::process::exit(1);
+            }
+            println!("Smooth RU {}", env!("CARGO_PKG_VERSION"));
+        }
         "--version" => println!("{} {}", smooth_core::APP, env!("CARGO_PKG_VERSION")),
         "--help" | "-h" | "/?" => println!("{HELP}"),
         other => {

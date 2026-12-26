@@ -35,10 +35,32 @@ pub fn run(args: &[String]) -> Result<()> {
         let _queue = CreateDispatcherQueueController(DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA })?;
         let has = |f: &str| args.iter().any(|a| a == f);
         let val = |f: &str| args.iter().find_map(|a| a.strip_prefix(f)?.strip_prefix('='));
-        smooth_core::i18n::set_polish(has("pl"));
+        smooth_core::i18n::set_language(if has("ru") {
+            smooth_core::config::Lang::Ru
+        } else if has("pl") {
+            smooth_core::config::Lang::Pl
+        } else {
+            smooth_core::config::Lang::En
+        });
         let gfx = Gfx::new()?;
         let scale: f32 = val("scale").and_then(|s| s.parse().ok()).unwrap_or(1.0);
         let mut st = demo(!has("light"), val("wall"), val("accent").and_then(Color::parse));
+        if has("antigravity") {
+            st.accounts.retain(|p| p.id == "codex");
+            st.cfg.ai.detail = smooth_core::config::Detail::Names;
+            st.cfg.ai.number = smooth_core::config::Number::Session;
+            st.cfg.bar.order = vec![Island::Cpu, Island::Memory, Island::Pill, Island::Apps, Island::Ai, Island::Antigravity, Island::Status];
+            if has("combined") {
+                st.cfg.bar.order.retain(|i| *i != Island::Antigravity);
+            }
+            if let Some(plan) = crate::jobs::antigravity() {
+                st.accounts.push(plan);
+            }
+            if has("icons") {
+                st.cfg.ai.detail = smooth_core::config::Detail::Icons;
+                st.apps.extend(os::apps::installed().into_iter().filter(|a| a.id.starts_with("OpenAI.Codex_") || matches!(a.name.as_str(), "Codex" | "Antigravity")));
+            }
+        }
         let name = args.first().map_or("bar", |s| s.as_str());
         if name == "layers" {
             let dir = std::path::PathBuf::from(args.get(1).map_or(".", |s| s.as_str()));
@@ -484,7 +506,7 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
     cfg.weather.town = Some(Town { name: "Kraków".into(), region: "Małopolskie, Polska".into(), lat: 50.0, lon: 20.0 });
     cfg.feeds.github = "ada".into();
     cfg.bar.hidden_apps = vec!["Hidden".into()];
-    let mut st = State::new(cfg, os::util::SystemLook { dark, transparency: true, animations: true, h24: true, polish: false, accent: None });
+    let mut st = State::new(cfg, os::util::SystemLook { dark, transparency: true, animations: true, h24: true, polish: false, russian: false, accent: None });
     let day = Date::new(2026, 5, 14);
     (st.now, st.day) = (day.at(16 * 60 + 29), day);
     st.user = "Ada Nowak".into();

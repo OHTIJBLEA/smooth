@@ -5,10 +5,11 @@ use smooth_compose::painter::Shared;
 use smooth_compose::Align;
 use smooth_core::agents::Phase;
 use smooth_core::color::{Color, Palette};
-use smooth_core::config::{Ai, Count, Detail, DiskShows, Island};
+use smooth_core::config::{Ai, Count, Detail, DiskShows, Island, Seat};
 use smooth_core::date::{countdown, minutes, span, Date};
 use smooth_core::feeds::Sky;
 use smooth_core::i18n::{plural, tr, weekday_short};
+use smooth_core::usage::{seats, Plan, Window};
 use smooth_core::{rect, Rect};
 
 pub const H: f32 = 40.0;
@@ -76,7 +77,7 @@ pub fn draw(ui: &mut Ui, i: Island) {
         s.detail = detail(st, i);
         s.take = st.shot.map(|s| s.id).filter(|_| i == Island::Pill && st.pill() == Pill::Shot);
         // Without words on it, it says them when pointed at.
-        s.tip = (i == Island::Ai && st.cfg.ai.detail == Detail::Rings).then(|| s.detail.clone());
+        s.tip = (matches!(i, Island::Ai | Island::Antigravity) && matches!(st.cfg.ai.detail, Detail::Rings | Detail::Icons)).then(|| s.detail.clone());
     }
     island(&mut Flow { ui: Some(ui), sh, c, x: 0.0, h }, st, ctx, i);
 }
@@ -92,8 +93,8 @@ fn detail(st: &State, i: Island) -> String {
             DiskShows::Activity => format!("{}: {} {}", d.letter, percent(d.busy), tr("active")),
         }),
         Island::Network => format!("{} {}, {} {}", tr("Download"), speed(s.down), tr("Upload"), speed(s.up)),
-        Island::Ai => {
-            let all: Vec<_> = on_bar(st).map(|(p, w)| format!("{} {}", p.name, percent(st.cfg.ai.shown(w.used / 100.0)))).collect();
+        Island::Ai | Island::Antigravity => {
+            let all: Vec<_> = on_bar(st, i).map(|(p, w)| format!("{} {}", p.name, percent(st.cfg.ai.shown(w.used / 100.0)))).collect();
             let what = if st.cfg.ai.count == Count::Left && !all.is_empty() { format!("{} ", tr("Left:")) } else { String::new() };
             what + &all.join(", ")
         }
@@ -132,6 +133,7 @@ fn whole(st: &State, i: Island) -> Option<(String, Act)> {
         Island::Disk => w("Disks"),
         Island::Network => w("Network"),
         Island::Ai => w("AI limits"),
+        Island::Antigravity => w("Antigravity"),
         Island::Github => w("GitHub"),
         Island::ScreenTime => w("Screen time"),
         Island::Wallpaper => w("Wallpaper"),
@@ -139,10 +141,30 @@ fn whole(st: &State, i: Island) -> Option<(String, Act)> {
     }
 }
 
-/// The AI accounts on the bar, each with the limit that stands for it.
-fn on_bar(st: &State) -> impl Iterator<Item = (&smooth_core::usage::Plan, smooth_core::usage::Window)> {
-    let seats = smooth_core::usage::seats(&st.cfg.ai, &st.accounts);
-    st.accounts.iter().zip(seats).filter(|x| x.1 == smooth_core::config::Seat::Bar).filter_map(|(p, _)| Some((p, p.main(st.cfg.ai.number, utc(st))?)))
+/// The button and the panel must always select the same accounts.
+pub(crate) fn quota_accounts(st: &State, island: Island) -> impl Iterator<Item = (&Plan, Seat)> {
+    let separate = st.cfg.bar.order.contains(&Island::Antigravity);
+    st.accounts.iter().zip(seats(&st.cfg.ai, &st.accounts)).filter(move |(plan, seat)| {
+        let dedicated = separate && plan.id == "antigravity" && *seat == Seat::Bar;
+        *seat != Seat::Hidden && dedicated == (island == Island::Antigravity)
+    })
+}
+
+fn on_bar(st: &State, island: Island) -> impl Iterator<Item = (&Plan, Window)> {
+    quota_accounts(st, island).filter(|(_, seat)| *seat == Seat::Bar).filter_map(|(p, _)| Some((p, p.main(st.cfg.ai.number, utc(st))?)))
+}
+
+/// Windows may list the Codex package as ChatGPT. Use the same icon in both views.
+pub(crate) fn plan_icon(ui: &Ui, p: &Plan, r: Rect) {
+    let apps = &ui.st.apps;
+    let name = if p.maker.is_empty() { &p.name } else { &p.maker };
+    let app = apps.iter().find(|a| a.name.eq_ignore_ascii_case(name))
+        .or_else(|| apps.iter().find(|a| p.id == "codex" && a.id.starts_with("OpenAI.Codex_")))
+        .or_else(|| apps.iter().find(|a| !name.is_empty() && a.name.starts_with(name)));
+    match app.and_then(|a| ui.st.icon(&a.id)) {
+        Some(icon) => ui.p.image_fit(&icon, r, 1.0),
+        None => letter(ui.p, &ui.c, name, r),
+    }
 }
 
 pub fn percent(v: f32) -> String {
@@ -366,14 +388,14 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                 f.gap(if glyph == '↓' { 8.0 } else { 0.0 });
             }
         }
-        Island::Ai => {
+        Island::Ai | Island::Antigravity => {
             let mut any = false;
             let cfg = &st.cfg.ai;
-            if cfg.detail == Detail::Rings && on_bar(st).next().is_some() {
+            if cfg.detail == Detail::Rings && on_bar(st, i).next().is_some() {
                 // One small thing, quiet until a limit is nearly used up. The rest is a click away.
                 f.x = (f.h - 24.0) / 2.0;
                 f.add(24.0, |ui, r| {
-                    for (i, (_, w)) in on_bar(st).take(3).enumerate() {
+                    for (i, (_, w)) in on_bar(st, i).take(3).enumerate() {
                         let v = w.used / 100.0;
                         ui.p.ring(r.cx(), r.cy(), 10.6 - 3.7 * i as f32, 2.3, cfg.shown(v), if v > 0.8 { load_color(&c, v) } else { c.dim }, load_track(&c, v));
                     }
@@ -381,12 +403,19 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                 f.x += (f.h - 24.0) / 2.0;
                 return;
             }
-            for (p, w) in on_bar(st) {
+            for (p, w) in on_bar(st, i) {
                 let v = w.used / 100.0;
                 let shown = cfg.shown(v);
                 f.gap(if any { 12.0 } else { 0.0 });
                 any = true;
-                f.add(20.0, |ui, r| ui.p.ring(r.cx(), r.cy(), 8.5, 3.0, shown, load_color(&c, v), load_track(&c, v)));
+                if cfg.detail == Detail::Icons {
+                    f.add(30.0, |ui, r| {
+                        ui.p.ring(r.cx(), r.cy(), 13.5, 2.2, shown, load_color(&c, v), load_track(&c, v));
+                        plan_icon(ui, p, r.center(18.0, 18.0));
+                    });
+                } else {
+                    f.add(20.0, |ui, r| ui.p.ring(r.cx(), r.cy(), 8.5, 3.0, shown, load_color(&c, v), load_track(&c, v)));
+                }
                 f.gap(7.0);
                 if cfg.detail == Detail::Names {
                     f.text(&p.name, 12.5, 400, c.dim);
@@ -397,7 +426,7 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
             if !any {
                 f.icon(g::BOLT, 14.0, c.dim);
                 f.gap(7.0);
-                f.text(tr("AI limits"), 12.5, 400, c.dim);
+                f.text(super::settings::island_name(i), 12.5, 400, c.dim);
             }
         }
         Island::Github => {
@@ -721,7 +750,7 @@ fn pill(f: &mut Flow, st: &State) {
             let w = f.sh.measure(&e.title, 13.0, 600, None).0.min(210.0).ceil() + 1.0;
             f.add(w, |ui, r| ui.text(&e.title, r, 13.0, 600, c.text));
             f.gap(8.0);
-            f.text(&if min > 0 { format!("{} {min} min", tr("in")) } else { tr("now").to_string() }, 12.5, 400, c.dim);
+            f.text(&if min > 0 { format!("{} {min} {}", tr("in"), if smooth_core::i18n::russian() { "мин" } else { "min" }) } else { tr("now").to_string() }, 12.5, 400, c.dim);
             f.gap(18.0);
         }
     }

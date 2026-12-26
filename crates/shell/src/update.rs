@@ -4,11 +4,12 @@
 use crate::jobs::{Link, Msg};
 use crate::{guard, win};
 use smooth_core::i18n::tr;
-use smooth_core::release::{self, Memory, Release, LARGEST, REPO};
+use smooth_core::release::{self, Memory, Release, Version, REPO};
 use smooth_core::store;
-use smooth_platform::util::{sha256, thread};
+use smooth_platform::util::thread;
 use smooth_platform::web;
 use std::os::windows::process::CommandExt;
+use std::{env, fs, io};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -69,31 +70,78 @@ pub fn look(link: &Link) {
 pub fn fetch(link: &Link, r: Release, trial: bool) {
     let link = link.clone();
     thread("update", move || {
-        let done = bytes(&link, &r).and_then(|b| replace(&exe(), &b, &r, trial));
+        let done = localized(&link, r.version)
+            .map_err(|_| tr("Could not build the Russian version. The current version is still installed.").to_owned())
+            .and_then(|b| replace(&exe(), &b, &r, trial));
         link.send(Msg::Updated(done));
     });
 }
-fn bytes(link: &Link, r: &Release) -> Result<Vec<u8>, String> {
-    let mut told = 0;
-    let part = |n: usize| {
-        let p = (n as u64 * 100 / r.size.max(1)).min(100);
-        if p >= told + 2 {
-            told = p;
-            link.send(Msg::Fetched(p as f32 / 100.0));
-        }
-    };
-    let b = match web::fetch(&r.url, LARGEST as usize, part) {
-        Err(e) if web::missing(&e) => {
-            let path = r.api.strip_prefix("https://api.github.com/").unwrap_or(&r.api);
-            gh(&["-H", "Accept: application/octet-stream", path]).ok_or(e.message())?
-        }
-        b => b.map_err(|e| e.message())?,
-    };
-    if b.len() as u64 != r.size || sha256(&b) != r.sum {
-        return Err(tr("What arrived is not what was published").into());
-    }
-    Ok(b)
+// On demand only. Never hand a stock executable to the swap/rollback code.
+fn localized(link: &Link, version: Version) -> io::Result<Vec<u8>> {
+    let base = smooth_platform::util::data_dir().join("ru-update");
+    let source = base.join(format!("src-{version}-{}", std::process::id()));
+    fs::create_dir(&source)?;
+    let result = build(&base, &source, version, |step| link.send(Msg::Fetched(step)));
+    // This directory belongs to just this attempt. Keep the Cargo cache between attempts.
+    let _ = fs::remove_dir_all(&source);
+    result
 }
+
+fn run(cmd: &mut Command) -> io::Result<()> {
+    let out = cmd.creation_flags(CREATE_NO_WINDOW.0).stdin(Stdio::null()).output()?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other(String::from_utf8_lossy(&out.stderr).into_owned()))
+    }
+}
+
+fn build(base: &Path, source: &Path, version: Version, progress: impl Fn(f32)) -> io::Result<Vec<u8>> {
+    let git = Path::new(r"E:\Git\cmd\git.exe");
+    let tag = format!("v{version}");
+    let url = format!("https://github.com/{REPO}.git");
+    run(Command::new(git).args(["clone", "--depth", "1", "--single-branch", "--branch", &tag, "--", &url]).arg(source))?;
+    progress(0.15);
+    run(Command::new(git).current_dir(source).args(["apply", "--ignore-space-change", "--whitespace=nowarn"]).arg(base.join("ru.patch")))?;
+    fs::copy(base.join("ru.txt"), source.join("crates/core/src/ru.txt"))?;
+    progress(0.25);
+
+    let bin = base.join("rust").join("bin");
+    let msvc = Path::new(r"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207");
+    let sdk = Path::new(r"C:\Program Files (x86)\Windows Kits\10");
+    let mut paths = vec![bin.clone(), msvc.join("bin/Hostx64/x64"), sdk.join("bin/10.0.26100.0/x64")];
+    let lib = env::join_paths([msvc.join("lib/x64"), sdk.join("Lib/10.0.26100.0/um/x64"), sdk.join("Lib/10.0.26100.0/ucrt/x64")]).map_err(io::Error::other)?;
+    paths.extend(env::split_paths(&env::var_os("PATH").unwrap_or_default()));
+    let path = env::join_paths(paths).map_err(io::Error::other)?;
+    let target = base.join("target");
+    let cargo = |args: &str| {
+        let mut c = Command::new(bin.join("cargo.exe"));
+        c.current_dir(source)
+            .env("PATH", &path)
+            .env("LIB", &lib)
+            .env("CARGO_HOME", base.join("cargo"))
+            .env("CARGO_TARGET_DIR", &target)
+            .env("CARGO_BUILD_JOBS", "4")
+            .env("CARGO_PROFILE_DEV_DEBUG", "0")
+            .env("CARGO_PROFILE_DEV_INCREMENTAL", "false")
+            .env("CARGO_PROFILE_DEV_OPT_LEVEL", "1")
+            .env("CARGO_PROFILE_DEV_PACKAGE_WINDOWS_OPT_LEVEL", "0")
+            .env("CARGO_PROFILE_DEV_PACKAGE_SMOOTH_PLATFORM_OPT_LEVEL", "0")
+            .env("CARGO_PROFILE_DEV_PACKAGE_SMOOTH_SHELL_OPT_LEVEL", "0")
+            .args(args.split_whitespace());
+        run(&mut c)
+    };
+    cargo("test --locked --quiet -p smooth-core -p smooth-shell")?;
+    progress(0.8);
+    cargo("build --locked --quiet -p smooth-shell")?;
+    let program = target.join("debug/smooth.exe");
+    if says(&program, "--check-ru").as_deref() != Some(&format!("Smooth RU {version}")) {
+        return Err(io::Error::other("Russian language check failed"));
+    }
+    progress(1.0);
+    fs::read(program)
+}
+
 
 fn replace(exe: &Path, bytes: &[u8], r: &Release, trial: bool) -> Result<(), String> {
     let (new, old) = (new(exe), old(exe));
@@ -105,9 +153,13 @@ fn replace(exe: &Path, bytes: &[u8], r: &Release, trial: bool) -> Result<(), Str
     };
     // A folder that belongs to administrators, for example.
     write().map_err(|e| format!("{} {e}", tr("Smooth cannot change its own file:")))?;
-    if says(&new).as_deref() != Some(&format!("{} {}", smooth_core::APP, r.version)) {
+    if says(&new, "--version").as_deref() != Some(&format!("{} {}", smooth_core::APP, r.version)) {
         let _ = std::fs::remove_file(&new);
         return Err(tr("The new version does not start on this computer").into());
+    }
+    if says(&new, "--check-ru").as_deref() != Some(&format!("Smooth RU {}", r.version)) {
+        let _ = fs::remove_file(&new);
+        return Err(tr("The Russian translation is missing or incomplete.").into());
     }
     let _ = std::fs::remove_file(&old);
     // Windows lets a program that is running be renamed, but not overwritten.
@@ -121,9 +173,9 @@ fn replace(exe: &Path, bytes: &[u8], r: &Release, trial: bool) -> Result<(), Str
         e.to_string()
     })
 }
-/// What a program answers to `--version`, if it does so within a moment.
-fn says(exe: &Path) -> Option<String> {
-    let mut p = Command::new(exe).arg("--version").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).creation_flags(CREATE_NO_WINDOW.0).spawn().ok()?;
+/// What a program answers to a query, if it does so within a moment.
+fn says(exe: &Path, arg: &str) -> Option<String> {
+    let mut p = Command::new(exe).arg(arg).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).creation_flags(CREATE_NO_WINDOW.0).spawn().ok()?;
     // Whoever looks for viruses wants to see a new program first, and may take a while.
     let end = wait(&mut p, Duration::from_secs(20));
     if end.is_none() {
@@ -197,7 +249,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let exe = dir.join("smooth.exe");
         std::fs::write(&exe, "the old one").unwrap();
-        let r = Release { version: release::Version(9, 9, 9), notes: vec![], url: String::new(), api: String::new(), size: 0, sum: String::new(), page: String::new() };
+        let r = Release { version: Version(9, 9, 9), notes: vec![], url: String::new(), api: String::new(), size: 0, sum: String::new(), page: String::new() };
         assert!(replace(&exe, b"not a program", &r, false).is_err());
         assert_eq!(std::fs::read_to_string(&exe).unwrap(), "the old one");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);

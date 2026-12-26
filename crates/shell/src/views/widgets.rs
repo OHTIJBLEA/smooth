@@ -2,10 +2,10 @@
 use super::bar::*;
 use crate::state::*;
 use crate::ui::*;
-use smooth_core::config::{Count, Island, Seat};
+use smooth_core::config::{Count, Island};
 use smooth_core::date::{span, Date, DAY};
 use smooth_core::i18n::{capital, plural, tr, weekday, weekday_short};
-use smooth_core::usage::{seats, Plan, Window};
+use smooth_core::usage::{Plan, Window};
 use smooth_core::{rect, Rect};
 use smooth_platform::media::{Button, Cmd, Player};
 use smooth_platform::wins::Win;
@@ -30,7 +30,11 @@ pub fn size(st: &State, ctx: Ctx, w: &What) -> (f32, f32) {
             Island::Memory | Island::Cpu => (340.0, PAD * 2.0 + 30.0 + 92.0 + 34.0 + TOP as f32 * 38.0),
             Island::Network => (340.0, PAD * 2.0 + 30.0 + 150.0 + 66.0),
             Island::Disk => (330.0, PAD * 2.0 + 34.0 + st.stats.disks.len().max(1) as f32 * 72.0 + 40.0),
-            Island::Ai => (404.0, (PAD * 2.0 + 34.0 + if plans(st).next().is_none() { 210.0 } else { plans_height(st) - 10.0 }).min(max).min(620.0)),
+            Island::Ai | Island::Antigravity => {
+                let height = plans_height(st, *i);
+                let body = if height == 0.0 { 210.0 } else { height - 10.0 };
+                (404.0, (PAD * 2.0 + 34.0 + body).min(max).min(620.0))
+            }
             Island::Github => (400.0, 260.0),
             Island::ScreenTime => (350.0, PAD * 2.0 + 40.0 + 60.0 + 118.0 + 8.0 + 6.0 * 38.0),
             Island::Wallpaper => (440.0, 460.0f32.min(max)),
@@ -130,7 +134,7 @@ pub fn draw(ui: &mut Ui, w: &What) {
             a.cut_top(6.0);
             ui.button(a.cut_top(34.0), None, tr("Free up space"), Kind::Normal, Act::Url("ms-settings:storagesense".into()));
         }
-        Island::Ai => limits(ui, a),
+        Island::Ai | Island::Antigravity => limits(ui, a, i),
         Island::Github => github(ui, a),
         Island::ScreenTime => screen(ui, a),
         Island::Wallpaper => {
@@ -178,7 +182,7 @@ fn big(ui: &mut Ui, a: &mut Rect, v: f32, what: &str) {
 fn share(v: f32) -> String {
     let p = v * 100.0;
     let s = if p < 9.95 { format!("{p:.1}%") } else { format!("{p:.0}%") };
-    if smooth_core::i18n::polish() {
+    if smooth_core::i18n::language() != smooth_core::config::Lang::En {
         s.replace('.', ",")
     } else {
         s
@@ -262,9 +266,36 @@ pub fn window_name(w: &Window) -> String {
     }
     .to_string()
 }
-/// The accounts of the panel.
-fn plans(st: &State) -> impl Iterator<Item = &Plan> {
-    st.accounts.iter().zip(seats(&st.cfg.ai, &st.accounts)).filter(|x| x.1 != Seat::Hidden).map(|x| x.0)
+fn model_period(w: &Window) -> (&str, &str) {
+    w.label.rsplit_once(" · ").unwrap_or((&w.label, ""))
+}
+
+/// Keep the bar's quota selection independent of the order of rows in either panel.
+fn plans(st: &State, island: Island) -> Vec<Plan> {
+    let mut cards: Vec<Plan> = Vec::new();
+    for (account, _) in quota_accounts(st, island) {
+        let mut account = account.clone();
+        if account.id == "antigravity" {
+            fn key(w: &Window) -> (bool, &str, i64) {
+                let model = model_period(w).0;
+                (model != "Gemini", model, w.length)
+            }
+            account.windows.sort_by(|a, b| key(a).cmp(&key(b)));
+        }
+        if island != Island::Antigravity {
+            cards.push(account);
+            continue;
+        }
+        for mut row in account.windows {
+            let (model, period) = model_period(&row);
+            if cards.last().is_none_or(|card| card.name != model) {
+                cards.push(Plan { name: model.into(), seen: account.seen, ..Default::default() });
+            }
+            row.label = period.to_string();
+            cards.last_mut().unwrap().windows.push(row);
+        }
+    }
+    cards
 }
 const HEAD: f32 = 30.0;
 const LIMIT: f32 = 44.0;
@@ -278,26 +309,28 @@ fn plan_height(p: &Plan, now: i64) -> f32 {
     let lines = trouble(p, now).is_some() as u8 + (p.spare > 0) as u8;
     26.0 + HEAD + p.windows.len() as f32 * LIMIT + lines as f32 * LINE + 10.0
 }
-fn plans_height(st: &State) -> f32 {
-    plans(st).map(|p| plan_height(p, utc(st))).sum()
+fn plans_height(st: &State, island: Island) -> f32 {
+    plans(st, island).iter().map(|p| plan_height(p, utc(st))).sum()
 }
 
-fn limits(ui: &mut Ui, mut a: Rect) {
+fn limits(ui: &mut Ui, mut a: Rect, island: Island) {
     let st = ui.st;
     let gear = rect(a.right() - 26.0, a.y - 3.0, 30.0, 30.0);
     let what = if st.cfg.ai.count == Count::Left { tr("what is left") } else { tr("what is used") };
-    let w = ui.p.measure(tr("AI limits"), 15.0, 600) + 9.0;
+    let heading = super::settings::island_name(island);
+    let w = ui.p.measure(heading, 15.0, 600) + 9.0;
     ui.text(what, rect(a.x + w, a.y + 1.0, a.w - w - 30.0, 24.0), 12.5, 400, ui.c.faint);
-    title(ui, &mut a, tr("AI limits"), "");
+    title(ui, &mut a, heading, "");
     ui.icon_button(gear, g::SETTINGS, tr("Settings"), Act::Open(What::Settings(Page::Ai)));
     a.cut_top(4.0);
-    if plans(st).next().is_none() {
+    let height = plans_height(st, island);
+    if height == 0.0 {
         let foot = a.cut_bottom(36.0);
         ui.empty(a, g::BOLT, tr("No numbers yet"), tr("Choose where they should come from"));
         ui.button(foot, None, tr("Choose sources"), Kind::Normal, Act::Open(What::Settings(Page::Ai)));
         return;
     }
-    ui.out.body = Some((a, plans_height(st)));
+    ui.out.body = Some((a, height));
 }
 fn plan(ui: &mut Ui, r: Rect, p: &Plan) {
     let (st, c, now) = (ui.st, ui.c, utc(ui.st));
@@ -306,13 +339,10 @@ fn plan(ui: &mut Ui, r: Rect, p: &Plan) {
     let mut h = q.cut_top(HEAD).inset(0.0, 1.0);
     h.h = 22.0;
     // The program of that service lends its icon, if it is here.
-    let app = st.apps.iter().find(|a| a.name.eq_ignore_ascii_case(&p.maker)).or_else(|| st.apps.iter().find(|a| a.name.starts_with(&p.maker)));
-    let icon = h.cut_left(22.0);
-    match app {
-        Some(a) => ui.picture(&IconRef::App(a.id.clone()), icon),
-        None => letter(ui.p, &c, &p.maker, icon),
+    if !p.maker.is_empty() {
+        plan_icon(ui, p, h.cut_left(22.0));
+        h.cut_left(9.0);
     }
-    h.cut_left(9.0);
     if now - p.seen > 1800 {
         let old = format!("{} {}", tr("Last seen"), span(now - p.seen));
         let w = ui.p.measure(&old, 11.5, 400) + 4.0;
@@ -320,7 +350,7 @@ fn plan(ui: &mut Ui, r: Rect, p: &Plan) {
     }
     let w = ui.p.measure(&p.name, 14.0, 600).min(h.w) + 7.0;
     ui.text(&p.name, h.cut_left(w), 14.0, 600, c.text);
-    if p.name != p.maker {
+    if !p.maker.is_empty() && p.name != p.maker {
         ui.text(&p.maker, h, 12.0, 400, c.faint);
     }
     for w in &p.windows {
@@ -526,8 +556,8 @@ fn preview(ui: &mut Ui, w: &Win, r: Rect, closes: bool, player: Option<&Player>)
 pub fn body(ui: &mut Ui, w: &What) {
     let st = ui.st;
     let mut a = ui.p.area();
-    if *w == What::Widget(Island::Ai) {
-        let all: Vec<_> = plans(st).cloned().collect();
+    if let What::Widget(island @ (Island::Ai | Island::Antigravity)) = w {
+        let all = plans(st, *island);
         for p in &all {
             let r = a.cut_top(plan_height(p, utc(st)));
             plan(ui, rect(r.x, r.y, r.w, r.h - 10.0), p);
@@ -555,13 +585,49 @@ mod tests {
     use super::*;
 
     fn example() -> State {
-        let mut st = State::new(Default::default(), smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None });
+        let mut st = State::new(Default::default(), smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, russian: false, accent: None });
         st.owner.insert(1, "Player".into());
         st.wins.push(Win { hwnd: 1, title: "Other.exe".into(), aumid: "Player.Id".into(), exe: r"C:\Apps\Player.exe".into(), pid: 1, minimized: false, monitor: 1 });
         for (key, app) in [(1, "Other.exe"), (2, "player.EXE")] {
             st.players.push(Player { key, app: app.into(), playing: key == 1, can_play_pause: true, can_prev: false, can_next: false });
         }
         st
+    }
+
+    #[test]
+    fn antigravity_is_separate_and_grouped_even_when_quotas_change() {
+        let mut st = example();
+        let data = r#"{"status":"SUCCESS","command":{"data":{"groups":[
+            {"name":"Claude and GPT models","buckets":[{"window":"weekly","remaining_fraction":0.2},{"window":"5h","remaining_fraction":1}]},
+            {"name":"Gemini Models","buckets":[{"window":"weekly","remaining_fraction":0.7},{"window":"5h","remaining_fraction":0.9}]}
+        ]}}}"#;
+        st.accounts.push(Plan { id: "codex".into(), name: "Codex".into(), maker: "Codex".into(), ..Default::default() });
+        st.accounts.push(smooth_core::usage::antigravity(data, 0).unwrap());
+        let combined = plans(&st, Island::Ai);
+        assert_eq!(combined.len(), 2);
+        assert_eq!(combined[0].id, "codex");
+        assert_eq!(combined[1].id, "antigravity");
+        let rows = &combined[1].windows;
+        assert_eq!(rows.iter().map(|w| (model_period(w).0, w.length)).collect::<Vec<_>>(),
+            [("Gemini", 18000), ("Gemini", 7 * DAY), ("Claude / GPT", 18000), ("Claude / GPT", 7 * DAY)]);
+        st.accounts[1].windows.reverse();
+        assert_eq!(plans(&st, Island::Ai), combined);
+        st.cfg.bar.order.push(Island::Antigravity);
+        let ai = plans(&st, Island::Ai);
+        assert_eq!(ai.len(), 1);
+        assert_eq!(ai[0].id, "codex");
+        let cards = plans(&st, Island::Antigravity);
+        assert_eq!(cards.len(), 2);
+        assert_eq!(cards[0].name, "Gemini");
+        assert_eq!(cards[1].name, "Claude / GPT");
+        for card in &cards {
+            assert_eq!(card.windows.iter().map(|w| w.length).collect::<Vec<_>>(), [18000, 7 * DAY]);
+        }
+        st.accounts[1].windows.reverse();
+        assert_eq!(plans(&st, Island::Antigravity), cards);
+        st.cfg.ai.accounts.insert("antigravity".into(), smooth_core::config::Seat::Hidden);
+        assert!(plans(&st, Island::Antigravity).is_empty());
+        assert_eq!(plans(&st, Island::Ai).len(), 1);
     }
 
     #[test]

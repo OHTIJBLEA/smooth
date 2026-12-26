@@ -306,7 +306,11 @@ pub fn weather(link: &Link, t: &Town) {
     thread("weather", move || link.send(Msg::Weather(os::web::get(&url).ok().and_then(|j| feeds::weather(&j)))));
 }
 pub fn towns(link: &Link, name: &str) {
-    let lang = if smooth_core::i18n::polish() { "pl" } else { "en" };
+    let lang = match smooth_core::i18n::language() {
+        smooth_core::config::Lang::Ru => "ru",
+        smooth_core::config::Lang::Pl => "pl",
+        _ => "en",
+    };
     let url = format!("https://geocoding-api.open-meteo.com/v1/search?count=6&language={lang}&name={}", smooth_core::search::encode(name));
     let link = link.clone();
     thread("towns", move || link.send(Msg::Towns(os::web::get(&url).map(|j| feeds::towns(&j)).unwrap_or_default())));
@@ -389,6 +393,9 @@ pub fn limits(link: &Link, cfg: &smooth_core::config::Ai) {
         if cfg.codex {
             all.extend(codex());
         }
+        if cfg.antigravity {
+            all.extend(antigravity());
+        }
         let files = t3_files();
         let mut t3: Vec<Plan> = files.iter().flatten().filter_map(|f| usage::t3(&std::fs::read_to_string(f).ok()?)).collect();
         // It reads all accounts together, so one that stayed behind was removed there.
@@ -412,7 +419,8 @@ pub fn limits(link: &Link, cfg: &smooth_core::config::Ai) {
         all.sort_by_key(|p| match p.id.as_str() {
             "claude" => 0,
             "codex" => 1,
-            _ => 2 + maker.iter().position(|m| *m == p.maker).unwrap_or(0),
+            "antigravity" => 2,
+            _ => 3 + maker.iter().position(|m| *m == p.maker).unwrap_or(0),
         });
         link.send(Msg::Limits(all, found));
     });
@@ -429,6 +437,47 @@ fn fetched(url: &str) -> String {
     kept.push((url.into(), Instant::now(), text.clone()));
     text
 }
+/// Only query the official CLI, with no terminal or interactive sign-in.
+pub fn antigravity() -> Option<Plan> {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+
+    static CACHE: Mutex<Option<(Instant, Option<Plan>)>> = Mutex::new(None);
+    let mut cache = CACHE.lock().ok()?;
+    if let Some((at, plan)) = &*cache {
+        if at.elapsed() < Duration::from_secs(300) {
+            return plan.clone();
+        }
+    }
+    let read = || -> Option<Plan> {
+        let exe = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join(r"agy/bin/agy.exe");
+        let mut child = Command::new(exe)
+            .args(["usage", "--json"])
+            .current_dir(data_dir())
+            .creation_flags(CREATE_NO_WINDOW.0)
+            .stdin(Stdio::null()).stderr(Stdio::null()).stdout(Stdio::piped())
+            .spawn().ok()?;
+        let start = Instant::now();
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) if status.success() => break,
+                Ok(None) if start.elapsed() < Duration::from_secs(20) => std::thread::sleep(Duration::from_millis(100)),
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+            }
+        }
+        let out = child.wait_with_output().ok()?;
+        usage::antigravity(std::str::from_utf8(&out.stdout).ok()?, os::util::now())
+    };
+    let plan = read();
+    *cache = Some((Instant::now(), plan.clone()));
+    plan
+}
+
 fn codex() -> Option<Plan> {
     use std::io::{Read, Seek, SeekFrom};
     let root = PathBuf::from(std::env::var_os("USERPROFILE")?).join(r".codex\sessions");

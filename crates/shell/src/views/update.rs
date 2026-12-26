@@ -88,7 +88,7 @@ pub fn draw(ui: &mut Ui) {
         }
     }
     let part = match u.stage {
-        Stage::Fetching(v) => Some((v, tr("Fetching the new version"))),
+        Stage::Fetching(v) => Some((v, tr("Building the Russian version…"))),
         Stage::Ready => Some((1.0, tr("Starting it"))),
         _ => None,
     };
@@ -111,7 +111,7 @@ pub fn draw(ui: &mut Ui) {
         foot.cut_right(6.0);
     };
     if newer {
-        last(if matches!(u.stage, Stage::Failed(_)) { tr("Try again") } else { tr("Update now") }, Kind::Primary, Act::Update);
+        last(if matches!(u.stage, Stage::Failed(_)) { tr("Try again") } else { tr("Update in Russian") }, Kind::Primary, Act::Update);
         last(tr("Later"), Kind::Quiet, Act::Close);
     } else {
         last(tr("Close"), Kind::Normal, Act::Close);
