@@ -9,7 +9,7 @@ use smooth_core::color::{rgb, Color, Palette};
 use smooth_core::config::{Agents, Config, Island};
 use smooth_core::date::Date;
 use smooth_core::edit::TextBox;
-use smooth_core::feeds::{Sky, Town, Weather};
+use smooth_core::feeds::{Hour, Sky, Town, Weather};
 use smooth_core::i18n::tr;
 use smooth_core::ics::Event;
 use smooth_core::release::{Note, Release, Version};
@@ -45,6 +45,12 @@ pub fn run(args: &[String]) -> Result<()> {
         let gfx = Gfx::new()?;
         let scale: f32 = val("scale").and_then(|s| s.parse().ok()).unwrap_or(1.0);
         let mut st = demo(!has("light"), val("wall"), val("accent").and_then(Color::parse));
+        if has("live") && args.first().is_some_and(|s| s == "weather") {
+            let cfg = Config::load(&crate::app::file("config.toml"));
+            let (town, weather) = cfg.weather.town.as_ref().and_then(crate::jobs::forecast).ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
+            st.cfg.weather.town = Some(town);
+            st.weather = Some(weather);
+        }
         if has("antigravity") {
             st.accounts.retain(|p| p.id == "codex");
             st.cfg.ai.detail = smooth_core::config::Detail::Names;
@@ -503,7 +509,7 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
     let mut cfg = Config::default();
     cfg.general.name = "Ada".into();
     cfg.bar.order = vec![Island::Wallpaper, Island::Github, Island::Cpu, Island::Memory, Island::Status, Island::Pill, Island::Apps, Island::Ai, Island::Disk];
-    cfg.weather.town = Some(Town { name: "Kraków".into(), region: "Małopolskie, Polska".into(), lat: 50.0, lon: 20.0 });
+    cfg.weather.town = Some(Town { name: "Kraków".into(), region: "Małopolskie, Polska".into(), gismeteo: String::new() });
     cfg.feeds.github = "ada".into();
     cfg.bar.hidden_apps = vec!["Hidden".into()];
     let mut st = State::new(cfg, os::util::SystemLook { dark, transparency: true, animations: true, h24: true, polish: false, russian: false, accent: None });
@@ -667,8 +673,12 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
         wind: 14.0,
         humidity: 62.0,
         sky: Sky::Partly,
+        description: String::new(),
         day: true,
-        hours: (0..24).map(|i| (((16 + i) % 24) as u8, 17.0 - i as f32 * 0.4, if i % 5 == 3 { Sky::Rain } else { Sky::Partly }, i as f32 * 7.0 % 60.0)).collect(),
+        hours: (0..7).map(|i| Hour {
+            hour: (16 + 3 * i) % 24, temp: 17.0 - i as f32, sky: if i == 3 { Sky::Rain } else { Sky::Partly },
+            day: i < 2, precipitation_mm: (i == 3).then_some(0.5),
+        }).collect(),
         days: (0..7).map(|i| (day.add(i), 6.0 + i as f32, 15.0 + (i % 3) as f32 * 2.0, [Sky::Partly, Sky::Rain, Sky::Clear][i as usize % 3])).collect(),
     });
     let win = |label: &str, used, left, length| Window { label: label.into(), used, resets_at: utc + left, length };

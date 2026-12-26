@@ -2,7 +2,7 @@
 use smooth_core::agents::Agent;
 use smooth_core::color::Color;
 use smooth_core::date::{self, Date};
-use smooth_core::feeds::{self, Town, Weather};
+use smooth_core::feeds::{self, gismeteo, Town, Weather};
 use smooth_core::i18n::tr;
 use smooth_core::ics::{self, Event};
 use smooth_core::removal::Remove;
@@ -50,8 +50,8 @@ pub enum Msg {
     Name(String, String),
     Recent(Vec<(String, String)>),
     Files(String, Vec<os::files::Hit>),
-    Weather(Option<Weather>),
-    Towns(Vec<Town>),
+    Weather(Town, Option<(Town, Weather)>),
+    Towns(String, Vec<Town>),
     Events(Vec<Event>),
     Github(Vec<(Date, u8, u32)>),
     Limits(Vec<Plan>, Found),
@@ -297,23 +297,42 @@ pub fn files(link: &Link, query: String) {
     });
 }
 
+fn search_towns(name: &str) -> Vec<Town> {
+    os::web::get(&gismeteo::search_url(name)).map(|html| gismeteo::towns(&html)).unwrap_or_default()
+}
+
+pub fn forecast(saved: &Town) -> Option<(Town, Weather)> {
+    let town = if saved.gismeteo.is_empty() {
+        gismeteo::resolve(saved, &search_towns(&saved.name))?
+    } else {
+        saved.clone()
+    };
+    let url = gismeteo::url(&town)?;
+    let current = os::web::get(&format!("{url}now/")).ok()?;
+    let today = os::web::get(&url).unwrap_or_default();
+    let tomorrow = os::web::get(&format!("{url}tomorrow/")).unwrap_or_default();
+    let weekly = os::web::get(&format!("{url}weekly/")).unwrap_or_default();
+    let weather = gismeteo::weather(&current, &today, &tomorrow, &weekly, os::util::now())?;
+    Some((town, weather))
+}
+
 pub fn weather(link: &Link, t: &Town) {
-    let url = format!(
-        "https://api.open-meteo.com/v1/forecast?latitude={:.3}&longitude={:.3}&current=temperature_2m,apparent_temperature,relative_humidity_2m,wind_speed_10m,weather_code,is_day&hourly=temperature_2m,weather_code,precipitation_probability&daily=weather_code,temperature_2m_max,temperature_2m_min&timezone=auto&forecast_days=7",
-        t.lat, t.lon
-    );
     let link = link.clone();
-    thread("weather", move || link.send(Msg::Weather(os::web::get(&url).ok().and_then(|j| feeds::weather(&j)))));
+    let town = t.clone();
+    thread("weather", move || {
+        let result = forecast(&town);
+        link.send(Msg::Weather(town, result));
+    });
 }
 pub fn towns(link: &Link, name: &str) {
-    let lang = match smooth_core::i18n::language() {
-        smooth_core::config::Lang::Ru => "ru",
-        smooth_core::config::Lang::Pl => "pl",
-        _ => "en",
-    };
-    let url = format!("https://geocoding-api.open-meteo.com/v1/search?count=6&language={lang}&name={}", smooth_core::search::encode(name));
+    let query = name.to_string();
     let link = link.clone();
-    thread("towns", move || link.send(Msg::Towns(os::web::get(&url).map(|j| feeds::towns(&j)).unwrap_or_default())));
+    thread("towns", move || {
+        let mut towns = search_towns(&query);
+        let name = query.to_lowercase();
+        towns.sort_by_key(|t| t.name.to_lowercase() != name);
+        link.send(Msg::Towns(query, towns));
+    });
 }
 /// Calendars from last year to next year; a calendar that cannot be fetched keeps its last copy.
 pub fn calendars(link: &Link, urls: Vec<String>) {

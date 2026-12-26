@@ -209,11 +209,17 @@ fn weather(ui: &mut Ui, mut a: Rect) {
     ui.p.text(sky_glyph(w.sky, w.day), h.cut_left(60.0), Ui::style(42.0, 400, c.text, smooth_compose::Align::Left));
     h.cut_left(8.0);
     ui.text(&degrees(st, w.temp), h.cut_left(84.0), 38.0, 600, c.text);
-    ui.right(town, rect(h.x, h.y + 10.0, h.w, 22.0), 15.0, 600, c.text);
-    ui.right(sky_name(w.sky), rect(h.x, h.y + 32.0, h.w, 18.0), 12.5, 400, c.dim);
+    ui.right(town, rect(h.x, h.y, h.w, 22.0), 15.0, 600, c.text);
+    let description = if smooth_core::i18n::russian() && !w.description.is_empty() { &w.description } else { sky_name(w.sky) };
+    ui.right(description, rect(h.x, h.y + 22.0, h.w, 18.0), 12.5, 400, c.dim);
+    if let Some(url) = st.cfg.weather.town.as_ref().and_then(smooth_core::feeds::gismeteo::url) {
+        let link = rect(h.right() - 76.0, h.y + 41.0, 76.0, 20.0);
+        ui.right("Gismeteo", link, 12.5, 500, c.accent);
+        ui.spot(link, "Gismeteo", 8.0, Act::Url(url));
+    }
     a.cut_top(8.0);
     let row = a.cut_top(24.0).columns(3, 4.0);
-    for (r, (l, v)) in row.into_iter().zip([(tr("Feels like"), degrees(st, w.feels)), (tr("Wind"), format!("{:.0} km/h", w.wind)), (tr("Humidity"), format!("{:.0}%", w.humidity))]) {
+    for (r, (l, v)) in row.into_iter().zip([(tr("Feels like"), degrees(st, w.feels)), (tr("Wind"), format!("{} {}", w.wind, tr("m/s"))), (tr("Humidity"), format!("{:.0}%", w.humidity))]) {
         let lw = ui.p.measure(l, 12.0, 400) + 5.0;
         ui.text(l, r, 12.0, 400, c.faint);
         ui.text(&v, rect(r.x + lw, r.y, r.w - lw, r.h), 12.0, 600, c.dim);
@@ -221,13 +227,23 @@ fn weather(ui: &mut Ui, mut a: Rect) {
     a.cut_top(10.0);
     let hours = a.cut_top(92.0);
     ui.card(hours);
-    for (r, (h, t, s, rain)) in hours.inset(8.0, 8.0).columns(7, 0.0).into_iter().zip(w.hours.iter().step_by(2)) {
-        ui.center(&st.clock(*h as i64 * 60), rect(r.x, r.y, r.w, 16.0), 10.8, 400, c.faint);
-        ui.p.text(sky_glyph(*s, (6..21).contains(h)), rect(r.x, r.y + 18.0, r.w, 24.0), Ui::style(17.0, 400, c.text, smooth_compose::Align::Center));
-        ui.center(&degrees(st, *t), rect(r.x, r.y + 43.0, r.w, 18.0), 13.0, 600, c.text);
-        ui.center(&if *rain >= 10.0 { format!("{rain:.0}%") } else { String::new() }, rect(r.x, r.y + 61.0, r.w, 14.0), 10.5, 400, c.accent);
+    if w.hours.is_empty() {
+        ui.center(tr("No forecast"), hours, 13.0, 400, c.dim);
+    }
+    for (r, point) in hours.inset(8.0, 8.0).columns(7, 0.0).into_iter().zip(&w.hours) {
+        ui.center(&st.clock(point.hour as i64 * 60), rect(r.x, r.y, r.w, 16.0), 10.8, 400, c.faint);
+        ui.p.text(sky_glyph(point.sky, point.day), rect(r.x, r.y + 18.0, r.w, 24.0), Ui::style(17.0, 400, c.text, smooth_compose::Align::Center));
+        ui.center(&degrees(st, point.temp), rect(r.x, r.y + 43.0, r.w, 18.0), 13.0, 600, c.text);
+        if let Some(mm) = point.precipitation_mm {
+            let amount = if smooth_core::i18n::russian() { mm.to_string().replace('.', ",") } else { mm.to_string() };
+            ui.center(&format!("{amount} {}", tr("mm")), rect(r.x, r.y + 61.0, r.w, 14.0), 10.5, 400, c.accent);
+        }
     }
     a.cut_top(10.0);
+    if w.days.is_empty() {
+        ui.center(tr("No forecast"), a, 13.0, 400, c.dim);
+        return;
+    }
     let (lo, hi) = w.days.iter().take(5).fold((f32::MAX, f32::MIN), |m, d| (m.0.min(d.1), m.1.max(d.2)));
     for (n, (d, l, h, s)) in w.days.iter().take(5).enumerate() {
         let mut r = a.cut_top(27.0);

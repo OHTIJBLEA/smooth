@@ -992,17 +992,27 @@ impl App {
                     self.dirty |= topic::SEARCH;
                 }
             }
-            Msg::Weather(w) => match w {
-                Some(w) => {
-                    st.weather = Some(w);
-                    self.dirty |= topic::WEATHER;
+            Msg::Weather(request, result) => {
+                if st.cfg.weather.town.as_ref() != Some(&request) {
+                    return;
                 }
-                // Perhaps there is no network yet.
-                None => self.later(Tick::Weather, 60_000),
-            },
-            Msg::Towns(v) => {
-                st.towns = v;
-                self.dirty |= topic::VIEW;
+                if let Some((town, w)) = result {
+                    if town != request {
+                        st.cfg.weather.town = Some(town);
+                        self.unsaved.config = true;
+                        self.after(Tick::Save, 400);
+                    }
+                    self.st.weather = Some(w);
+                    self.dirty |= topic::WEATHER | topic::VIEW;
+                } else {
+                    self.later(Tick::Weather, 60_000);
+                }
+            }
+            Msg::Towns(query, v) => {
+                if st.draft(Field::Town).trim() == query {
+                    st.towns = v;
+                    self.dirty |= topic::VIEW;
+                }
             }
             Msg::Events(v) => {
                 st.events = v;
